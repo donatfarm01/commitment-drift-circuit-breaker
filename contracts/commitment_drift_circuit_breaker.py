@@ -53,10 +53,12 @@ def _fingerprint(text: str) -> str:
 
 def _fetch(url: str) -> str:
     res = gl.nondet.web.get(url)
-    if res.status_code >= 500:
-        raise gl.vm.UserError(f"{ERROR_TRANSIENT} source returned {res.status_code}")
-    if res.status_code >= 400:
-        raise gl.vm.UserError(f"{ERROR_EXTERNAL} source returned {res.status_code}")
+    # GenVM versions expose this as `status` or `status_code`.
+    code = int(getattr(res, "status_code", getattr(res, "status", 200)))
+    if code >= 500:
+        raise gl.vm.UserError(f"{ERROR_TRANSIENT} source returned {code}")
+    if code >= 400:
+        raise gl.vm.UserError(f"{ERROR_EXTERNAL} source returned {code}")
     page = _normalize(res.body.decode("utf-8", "replace"))
     if len(page) < 40:
         raise gl.vm.UserError(f"{ERROR_EXTERNAL} source page is empty or unreadable")
