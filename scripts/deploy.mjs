@@ -12,7 +12,11 @@ const code = new Uint8Array(
 );
 console.log("deployer", account.address);
 console.log("schema methods", Object.keys((await client.getContractSchemaForCode(code)).methods));
-const hash = await client.deployContract({ code, args: [] });
+// Current Studionet requires fee fields; Studio credits any shortfall,
+// so this is still free testnet GEN, never real funds.
+const estimate = await client.estimateTransactionFees();
+const fees = { distribution: estimate.distribution, feeValue: estimate.feeValue };
+const hash = await client.deployContract({ code, args: [], fees });
 console.log("deploy tx", hash);
 const tx = await client.waitForFinalization({ hash });
 if (!isSuccessful(tx)) throw new Error(`deploy failed: ${tx.statusName} ${tx.txExecutionResultName}`);
