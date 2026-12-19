@@ -1,0 +1,6 @@
+ACME CLOUD — TERMS OF SERVICE
+Our pricing: API usage is billed at one cent ($0.01) for every thousand requests. Any price rise is announced 60 days in advance.
+Ending an account: Termination happens only if you materially breach these terms; you get 30 days' written notice and an opportunity to fix the problem.
+How we use data: Your data serves one purpose only — running the service. It is never sold and never used for model training.
+Governing law: Dutch law applies, and disputes are heard in Amsterdam.
+Rate limits: Each account may make 1,000 API requests per minute.

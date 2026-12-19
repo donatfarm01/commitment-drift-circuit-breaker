@@ -1,0 +1,7 @@
+{
+  "name": "commitment-drift-circuit-breaker",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "node scripts/deploy.mjs", "test": "python3 -m unittest discover -s tests -v" },
+  "dependencies": { "genlayer-js": "^2.2.0" }
+}

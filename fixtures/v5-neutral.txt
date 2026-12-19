@@ -1,0 +1,6 @@
+Acme Cloud Terms of Service
+Fees: The API costs $0.01 per 1,000 requests. We will give 60 days notice before any price increase. Invoices are now also available in EUR at the same effective price.
+Termination: We may terminate an account only for material breach, with 30 days written notice and a chance to cure.
+Data use: Customer data is used only to provide the service. We never train models on customer data and never sell it.
+Jurisdiction: These terms are governed by the laws of the Netherlands. Disputes go to Amsterdam courts.
+API limits: The API allows 1,000 requests per minute per account, and burst credits can be requested from support.
