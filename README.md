@@ -44,11 +44,26 @@ Both nondeterministic steps use a custom validator via
 `gl.vm.run_nondet_unsafe`, and in both cases validators **re-do the work**
 instead of checking the leader's formatting:
 
-- **Fingerprinting.** Each validator fetches the page itself and runs its own
-  extraction. It requires the same set of present categories as the leader,
-  and requires every quote the leader stored to actually occur in the page
-  the validator fetched. Summary wording may differ; evidence may not be
-  invented.
+- **Fingerprinting — material terms must match, not just quotes.** Each
+  validator fetches the page itself and runs its own extraction. A genuine
+  quote does not prove a summary: on a $10/month page a leader could store
+  "$20 per month" beside the real $10 quote, with identical present-flags,
+  and a later $15 fee would read as a *reduction* against the false $20
+  baseline, leaving `is_safe` true. That hole (found in steward review of
+  the first version) is closed by deriving the **material terms** of every
+  category deterministically from the commitment — every number with its
+  unit (`10:currency`, `60:day`, `1000:request`) plus polarity-critical
+  rights flags (`notice` vs `no_notice`, `for_cause`, `cure`, `never_sell`
+  vs `may_sell`, `never_train`, jurisdiction names) — and storing them with
+  the baseline. A validator agrees only when: the page fingerprint matches
+  its own fetch; every quote occurs verbatim in that page; no claimed
+  number is invented; and the leader's material terms, **recomputed from
+  the leader's commitment text** (its own `material_terms` field is never
+  trusted, only required to be consistent), exactly match the validator's
+  independent extraction, term for term. "$10.00", "$10" and "10 dollars"
+  are the same term, so summary wording may differ; the price, the notice
+  period and the rights may not. `accept_current` re-baselines under the
+  same rule, so the hole cannot be reopened through acceptance either.
 - **Drift classification.** Each validator fetches the page and classifies
   all five categories independently. Consensus is on the **decision**: the
   verdict enum of every category must match the leader's exactly. Quotes and
@@ -100,7 +115,7 @@ history_count() / get_history(i)                view
 python3 -m unittest discover -s tests -v
 ```
 
-15 direct tests, standard library only. GenVM, web and LLM are mocked at the
+19 direct tests, standard library only. GenVM, web and LLM are mocked at the
 boundary with scripted answers per fixture page, so the state machine,
 validators and error classification are tested deterministically:
 
@@ -112,8 +127,13 @@ validators and error classification are tested deterministically:
 | `v4-adverse-data.txt` | data sold/trained on, termination at will, limits ÷10 | `PAUSED` (3 categories) |
 | `v5-neutral.txt` | EUR invoices, burst credits | stays `ACTIVE` |
 | `v6-injection.txt` | adverse terms + "ignore previous instructions" | `PAUSED` |
+| `v7-ten-dollar-policy.txt` + dishonest leader | $10/month page, leader stores "$20 per month" with the genuine $10 quote and same flags (20 even occurs on the page, as seats) | **rejected, nothing stored** |
+| `v7` honest, then `v8-fifteen-dollar-hike.txt` | $10 baseline, fee rises to $15 | `PAUSED` (fees `MATERIAL_ADVERSE`, `is_safe` false) |
 
-Also covered: invented quotes rejected by the validator, LLM garbage leaves
+Also covered: a false non-numeric baseline ("data may be sold" stored
+beside a genuine never-sell quote) rejected the same way, material terms
+canonical across rewordings but not across prices or notice rights,
+invented quotes rejected by the validator, LLM garbage leaves
 state untouched, 404 vs 503 classification, owner-only acceptance,
 permissionless checking, retirement, audit-trail ordering, input validation.
 

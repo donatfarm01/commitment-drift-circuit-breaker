@@ -1,25 +1,58 @@
 # Live deployment — GenLayer Studionet
 
-- **Network:** stable Studionet, chain 61999
-- **Contract:** `0xB65B6741fd27546De6556fA88B416e42291A6cDC`
-- **Studio:** https://studio.genlayer.com/?import-contract=0xB65B6741fd27546De6556fA88B416e42291A6cDC
-- **Explorer:** https://explorer-studio.genlayer.com/address/0xB65B6741fd27546De6556fA88B416e42291A6cDC
-- **Deployer:** `0x991554867784252e8fB49D253a6C58752c185178` (Studio testnet account)
+## Fixed version (20 Dec 2026) — the version to review
 
-## Exercised end to end (19 Dec 2026)
+- **Network:** stable Studionet, chain 61999
+- **Contract:** `0xAC3972BFdBb8a123fC0886758DA602F990852a7b`
+- **Studio:** https://studio.genlayer.com/?import-contract=0xAC3972BFdBb8a123fC0886758DA602F990852a7b
+- **Explorer:** https://explorer-studio.genlayer.com/address/0xAC3972BFdBb8a123fC0886758DA602F990852a7b
+- **Deployer:** `0xc2b7b39Bf314011b84117cC83e6a64EB8c30dfa3` (Studio testnet account)
+
+### What was fixed, and why
+
+Steward review of the first version found a false-baseline hole: *"Register
+a $10/month policy. Baselines claiming $10 or $20 both pass with the same
+category flags and genuine $10 quote. A later $15 fee is a hike against $10
+but a reduction against $20, so the false baseline can leave is_safe true.
+Require validators to match material baseline terms against their
+independent extraction before storing them."*
+
+Exactly that is now implemented. The material terms of every category —
+every number with its unit plus polarity-critical rights flags — are derived
+deterministically from each commitment and stored with the baseline, and a
+validator agrees only when the leader's terms, recomputed from the leader's
+commitment text, exactly match the validator's own independent extraction
+of the page it fetched (plus matching page fingerprint, verbatim quotes,
+and no invented numbers). `accept_current` re-baselines under the same rule.
+
+### Exercised end to end (20 Dec 2026)
 
 | Step | Transaction | Result |
 |---|---|---|
-| Deploy | `0x22aec5d23f80e16871b000dbde50b6c578ed7dfb2d405f1723822bec44c6882f` | finalized, `FINISHED_WITH_RETURN` |
-| `register_source` on `fixtures/live-terms.txt` (v1 terms) | `0x70f385cabd7bd66eb3007abb437b2e3538826c81359c8c741508c997403578db` | all five commitments fingerprinted with verbatim quotes, status `ACTIVE`, `is_safe = true` |
-| `check_source` (page still identical) | `0x828fae338e792088d1fa477c921203f2c0ceeb3cc216cd24ed76dfd5d18cb11f` | every category `UNCHANGED` |
-| Live fixture changed to the v3 terms: price $0.01 -> $0.04 per 1,000 requests, 60-day notice removed | (git commit) | — |
-| `check_source` after the drift | `0x393a88ecdb7c9b4205d286e95c63c5e620aad175460dc240a2914af4ef24776a` | `fees: MATERIAL_ADVERSE`, other four categories `UNCHANGED`, status **`PAUSED`**, `is_safe = false` |
+| Deploy | `0x9d524513512953541feb796b0061432d8fb67936376367eba5611cfffb0bbdc8` | finalized, `FINISHED_WITH_RETURN` |
+| `register_source` on `fixtures/live-terms-v2.txt` ($10/month policy) | `0x301043e6b6337eac815fc35b092d1d8beaddf3ba07a9ab82e336b30f7c5c58c7` | baseline stored only after material-terms consensus; on-chain fees terms `["10:currency", "60:day"]` + `notice`, termination `30:day` + `for_cause/cure/notice`, data `never_sell/never_train/service_only`, jurisdiction `name:netherlands/name:amsterdam`, limits `1000:request`; `ACTIVE`, `is_safe = true` |
+| `check_source` right after the fixture change | `0xc47fa304e52d911007d3b8565e1bcbc5f3e3bb58b4bbad7f3facf7009d2c9574` | upstream cache still served the $10 page, fingerprint identical, `UNCHANGED` (visible in the audit trail, not hidden) |
+| Live fixture changed: $10 -> $15 per month, everything else identical | (git commit) | — |
+| `check_source` after the hike | `0xf67ee47fa17171012b2c0cf4bd3f30ca3664d3805f51b5dcff72f4955debb6c2` | `fees: MATERIAL_ADVERSE`, other four `UNCHANGED`, status **`PAUSED`**, `is_safe = false` |
 
-The consensus reason stored on-chain for fees: "The price increased from
-$0.01 to $0.04 per 1,000 requests, and the 60-day price-increase notice
-protection was removed."
+Consensus reason stored on-chain: "The price rose from $10 to $15 per month,
+although the 60 days notice for increases remains." This is precisely the
+steward's scenario: against a false $20 baseline this $15 would have looked
+like a reduction; the false baseline can no longer be stored in the first
+place.
 
-Note: web fetches can be cached upstream for a few minutes, which is why the
-first check after the fixture change still saw the old page. That is visible
-in the audit trail rather than hidden.
+Honest split of evidence: a dishonest leader cannot be produced on demand
+on Studionet, so the rejection of the false $20 baseline (genuine $10 quote,
+same flags, 20 even present on the page as seats) and of a false non-numeric
+baseline is proven in the direct tests, where the leader lies and the
+validators re-extract honestly. What Studionet proves live is that honest
+validators reach material-terms consensus on the real $10 baseline, the
+terms are stored on-chain, and the $15 hike trips the breaker.
+
+## First version (19 Dec 2026, superseded)
+
+- **Contract:** `0xB65B6741fd27546De6556fA88B416e42291A6cDC` — registered a
+  v1 fixture, checked identical (`UNCHANGED`), then paused on a $0.01 ->
+  $0.04 fee hike with the notice protection removed (`is_safe = false`).
+  Kept for history; it has the false-baseline hole described above and
+  should not be used.
