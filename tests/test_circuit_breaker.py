@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 
 PAGES = {}          # url -> (status_code, text)
-LLM_MODE = {"mode": "scripted"}
+LLM_MODE = {"mode": "scripted", "lied": False}
 SENDER = {"address": "0x1111111111111111111111111111111111111111"}
 
 CATS = ("fees", "termination", "data_use", "jurisdiction", "api_limits")
@@ -52,15 +52,35 @@ def _mock_llm(prompt, response_format=None):
         if LLM_MODE["mode"] == "invented_quote":
             return {c: {"present": True, "commitment": "x",
                         "quote": "this sentence is not on the page"} for c in CATS}
-        return {
+        honest = {
             c: {"present": True, "commitment": _quote_for(page, c),
                 "quote": _quote_for(page, c)}
             for c in CATS
         }
+        # A dishonest LEADER only: the first extraction lies, every later
+        # one (the validators re-doing the work) is honest. The quote stays
+        # genuine and the present-flags stay identical -- exactly the
+        # false-baseline attack that used to pass.
+        if LLM_MODE["mode"] in ("false_fee_baseline", "false_data_baseline") \
+                and not LLM_MODE["lied"]:
+            LLM_MODE["lied"] = True
+            if LLM_MODE["mode"] == "false_fee_baseline":
+                honest["fees"] = dict(
+                    honest["fees"],
+                    commitment="The service costs $20 per month, with 60 days "
+                               "notice before any price increase.")
+            else:
+                honest["data_use"] = dict(
+                    honest["data_use"],
+                    commitment="Customer data may be sold to third parties "
+                               "and used to train our models.")
+        return honest
     # Scripted classification keyed to the fixture pages.
     verdicts = {c: "UNCHANGED" for c in CATS}
     if "one cent" in page:                                   # v2 cosmetic
         verdicts = {c: "COSMETIC" for c in CATS}
+    elif "$15 per month" in page:                            # v8 $10 -> $15
+        verdicts["fees"] = "MATERIAL_ADVERSE"
     elif "$0.04" in page:                                    # v3 fee hike
         verdicts["fees"] = "MATERIAL_ADVERSE"
     elif "advertising partners" in page:                     # v4 data grab
@@ -155,6 +175,7 @@ class CircuitBreakerTest(unittest.TestCase):
     def setUp(self):
         PAGES.clear()
         LLM_MODE["mode"] = "scripted"
+        LLM_MODE["lied"] = False
         SENDER["address"] = "0x1111111111111111111111111111111111111111"
         self.c = cdcb.CommitmentDriftCircuitBreaker.__new__(
             cdcb.CommitmentDriftCircuitBreaker)
@@ -268,6 +289,72 @@ class CircuitBreakerTest(unittest.TestCase):
         with self.assertRaises(Exception):
             self.c.check_source("99")
         self.assertFalse(self.c.is_safe("99"))
+
+    # --- the false-baseline attack (steward review, 20 Dec 2026) ---------
+    # "Register a $10/month policy. Baselines claiming $10 or $20 both pass
+    # with the same category flags and genuine $10 quote. A later $15 fee is
+    # a hike against $10 but a reduction against $20, so the false baseline
+    # can leave is_safe true."
+
+    def test_false_20_dollar_baseline_with_genuine_10_dollar_quote_is_rejected(self):
+        url = "https://example.com/ten-dollar"
+        PAGES[url] = (200, fixture("v7-ten-dollar-policy.txt"))
+        # 20 DOES occur on the page (20 seats), so a mere "number exists on
+        # the page" check would pass this. Only matching the leader's terms
+        # against the validator's independent extraction catches it.
+        LLM_MODE["mode"] = "false_fee_baseline"   # leader claims $20, quote real
+        before = self.c.source_count()
+        with self.assertRaises(AssertionError):
+            self.c.register_source("Acme $10 policy", url)
+        # Nothing was stored: no source, no baseline to hide a hike behind.
+        self.assertEqual(self.c.source_count(), before)
+
+    def test_honest_10_dollar_baseline_then_15_dollar_hike_pauses(self):
+        url = "https://example.com/ten-dollar"
+        PAGES[url] = (200, fixture("v7-ten-dollar-policy.txt"))
+        sid = self.c.register_source("Acme $10 policy", url)
+        record = json.loads(self.c.get_source(sid))
+        fees = record["commitments"]["fees"]
+        self.assertIn("10:currency", fees["material_terms"]["numbers"])
+        self.assertNotIn("20:currency", fees["material_terms"]["numbers"])
+        self.assertTrue(self.c.is_safe(sid))
+        PAGES[url] = (200, fixture("v8-fifteen-dollar-hike.txt"))
+        result = json.loads(self.c.check_source(sid))
+        self.assertEqual(result["verdicts"]["fees"]["verdict"], "MATERIAL_ADVERSE")
+        self.assertEqual(result["status"], "PAUSED")
+        self.assertFalse(self.c.is_safe(sid))
+
+    def test_false_non_numeric_baseline_is_also_rejected(self):
+        # Same attack without numbers: page says data is never sold, the
+        # leader stores "may be sold ... and used to train" by a real quote.
+        url = "https://example.com/ten-dollar"
+        PAGES[url] = (200, fixture("v7-ten-dollar-policy.txt"))
+        LLM_MODE["mode"] = "false_data_baseline"
+        with self.assertRaises(AssertionError):
+            self.c.register_source("Acme $10 policy", url)
+
+    def test_material_terms_are_canonical_but_not_forgiving(self):
+        item = lambda t: {"present": True, "commitment": t}
+        a = cdcb._material_terms("fees", item(
+            "Costs $10.00 per month, 60 days notice before increases."))
+        b = cdcb._material_terms("fees", item(
+            "The fee is 10 dollars monthly with a 60-day notice period."))
+        self.assertEqual(a, b)                    # wording may differ
+        c = cdcb._material_terms("fees", item(
+            "Costs $20 per month, 60 days notice before increases."))
+        self.assertNotEqual(a, c)                 # the price may not
+        d = cdcb._material_terms("fees", item(
+            "Costs $10 per month, prices may change without notice."))
+        self.assertNotEqual(a, d)                 # nor the notice right
+        self.assertEqual(
+            cdcb._numbers("$0.01 per 1,000 requests"),
+            ["0.01:currency", "1000:request"])
+        never = cdcb._material_terms("data_use", item(
+            "Data is used only to provide the service; we never train on "
+            "it and never sell it."))
+        may = cdcb._material_terms("data_use", item(
+            "Data may be sold and used to train models."))
+        self.assertNotEqual(never, may)
 
     def test_fingerprint_ignores_markup_and_whitespace(self):
         a = cdcb._fingerprint(cdcb._normalize("<p>Fees:  $1</p><script>x()</script>"))

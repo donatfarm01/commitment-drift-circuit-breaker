@@ -71,6 +71,120 @@ def _clean(value, limit: int) -> str:
     return re.sub(r"\s+", " ", value).strip()[:limit]
 
 
+# --- Material baseline terms -------------------------------------------------
+# A genuine quote does NOT prove a summary. On a page that says "$10 per
+# month", a leader can store the commitment "$20 per month" next to the real
+# $10 quote, with the same present-flags -- and a later rise to $15 then
+# reads as a reduction against the false $20 baseline, leaving is_safe true.
+# So the baseline is never trusted as prose: the material terms of every
+# category are derived deterministically from the commitment (every number
+# with its unit, plus the polarity-critical rights flags), stored with it,
+# and a validator only agrees when the leader's terms, recomputed from the
+# leader's own commitment text, exactly match the terms of the validator's
+# independent extraction of the page it fetched itself.
+
+_UNIT_ALIASES = {
+    "%": "percent", "percent": "percent",
+    "usd": "currency", "eur": "currency", "gbp": "currency",
+    "dollar": "currency", "dollars": "currency",
+    "day": "day", "days": "day", "hour": "hour", "hours": "hour",
+    "minute": "minute", "minutes": "minute", "second": "second",
+    "seconds": "second", "week": "week", "weeks": "week",
+    "month": "month", "months": "month", "year": "year", "years": "year",
+    "request": "request", "requests": "request", "user": "user",
+    "users": "user", "seat": "seat", "seats": "seat",
+    "gb": "gb", "mb": "mb", "tb": "tb",
+}
+_NUMBER_RE = re.compile(
+    r"(\$|\u20ac|\u00a3)?\s?(\d[\d,]*(?:\.\d+)?)\s*-?\s*"
+    r"(%|percent|usd|eur|gbp|dollars?|days?|hours?|minutes?|seconds?|"
+    r"weeks?|months?|years?|requests?|users?|seats?|gb|mb|tb)?\b",
+    re.IGNORECASE,
+)
+
+
+def _canonical_number(raw: str) -> str:
+    raw = raw.replace(",", "")
+    if "." in raw:
+        whole, frac = raw.split(".", 1)
+        frac = frac.rstrip("0")
+        whole = whole.lstrip("0") or "0"
+        return whole + ("." + frac if frac else "")
+    return raw.lstrip("0") or "0"
+
+
+def _numbers(text: str) -> list:
+    """Every number in the text as canonical 'value:unit', sorted.
+
+    '$10.00', '$10' and '10 dollars' are the same term; '$10' and '$20',
+    or '60 days' and '60 requests', are not.
+    """
+    found = []
+    for symbol, value, unit in _NUMBER_RE.findall(text):
+        kind = "currency" if symbol else _UNIT_ALIASES.get(unit.lower(), "")
+        found.append(_canonical_number(value) + ":" + kind)
+    return sorted(found)
+
+
+def _flags(cat: str, commitment: str) -> list:
+    """Polarity-critical non-numeric terms: the rights a rewording may not
+    flip. Negation is part of the term -- 'never sell' and 'may sell' are
+    opposite flags, never the same one."""
+    t = commitment.lower()
+    flags = []
+    no_notice = bool(re.search(r"(without|no|not require[sd]?|waiv\w*)[^.]{0,24}notice", t))
+    if cat in ("fees", "termination"):
+        if no_notice:
+            flags.append("no_notice")
+        elif "notice" in t:
+            flags.append("notice")
+    if cat == "fees":
+        if re.search(r"\bfree\b|no charge", t):
+            flags.append("free")
+        if "auto-renew" in t or "automatically renew" in t:
+            flags.append("auto_renew")
+    if cat == "termination":
+        if re.search(r"material breach|for cause|only for|only if", t):
+            flags.append("for_cause")
+        if re.search(r"any reason|at will|sole discretion", t):
+            flags.append("at_will")
+        if "cure" in t:
+            flags.append("cure")
+    if cat == "data_use":
+        for verb, name in (("sell|sold|sale", "sell"), ("train", "train"),
+                           ("share|shared", "share")):
+            negated = bool(re.search(
+                r"(never|not|no|n't)[^.]{0,32}(" + verb + r")", t))
+            present = bool(re.search(r"\b(" + verb + r")\w*\b", t))
+            if negated:
+                flags.append("never_" + name)
+            elif present:
+                flags.append("may_" + name)
+        if re.search(r"only (to|for)|solely", t):
+            flags.append("service_only")
+    if cat == "jurisdiction":
+        # The governing law and venue are proper names; they must be the
+        # names the validator extracted, not a friendlier jurisdiction.
+        for word in re.findall(r"(?<![.!?]\s)\b[A-Z][a-z]{2,}\b", commitment):
+            if word.lower() not in ("these", "the", "disputes", "terms",
+                                    "jurisdiction", "governing"):
+                flags.append("name:" + word.lower())
+    if cat == "api_limits" and "unlimited" in t:
+        flags.append("unlimited")
+    return sorted(set(flags))
+
+
+def _material_terms(cat: str, item: dict) -> dict:
+    if not item.get("present"):
+        return {"present": False, "numbers": [], "flags": []}
+    commitment = item.get("commitment", "")
+    return {
+        "present": True,
+        "numbers": _numbers(commitment),
+        "flags": _flags(cat, commitment),
+    }
+
+
 def _extract(page: str) -> dict:
     """Extract the standing commitment in each fixed category."""
     prompt = f"""You are extracting standing commitments from a published policy page.
@@ -81,7 +195,15 @@ For EVERY category, report:
 - "present": true if the page makes a commitment in that category, else false
 - "commitment": one precise sentence stating the commitment, keeping every
   number, deadline, notice period and condition exactly as published
-  (empty string if absent)
+  (empty string if absent). The numbers and rights in this sentence are
+  checked term by term against other validators' independent extractions,
+  so include ALL of them and invent none: for fees the price, its period
+  and any notice before increases; for termination whether it needs cause
+  or material breach, the notice, and any chance to cure; for data_use
+  whether data may be sold, shared or trained on, or never is; for
+  jurisdiction the governing-law and venue names exactly as published;
+  for api_limits every limit and quota number. Write numbers as digits
+  exactly as published (for example $10, 60 days, 1,000 requests).
 - "quote": a short verbatim quote copied character-for-character from the
   page that supports it (empty string if absent)
 
@@ -110,11 +232,16 @@ Respond with JSON only:
         quote = _clean(item.get("quote"), MAX_QUOTE_CHARS)
         if present and not commitment:
             raise gl.vm.UserError(f"{ERROR_LLM} {cat} present without a commitment")
-        result[cat] = {
+        if present and not quote:
+            raise gl.vm.UserError(f"{ERROR_LLM} {cat} present without a quote")
+        item = {
             "present": present,
             "commitment": commitment if present else "",
             "quote": quote if present else "",
         }
+        # Derived here, deterministically, never taken from the model.
+        item["material_terms"] = _material_terms(cat, item)
+        result[cat] = item
     if not any(result[c]["present"] for c in CATEGORIES):
         raise gl.vm.UserError(f"{ERROR_EXPECTED} page contains no recognizable commitments")
     return result
@@ -232,10 +359,19 @@ class CommitmentDriftCircuitBreaker(gl.Contract):
         """Fetch + extract under custom consensus.
 
         Validators do not trust the leader's summary: each fetches the page
-        itself, runs its own extraction, and requires (a) the same set of
-        present categories and (b) every leader quote to actually occur in
-        the page it fetched. Wording of summaries may differ; the evidence
-        may not be invented.
+        itself, runs its own extraction, and requires (a) the same page
+        fingerprint, (b) every leader quote to actually occur verbatim in
+        the page it fetched, (c) every number in the leader's commitments
+        to occur on that page, and (d) the material terms of every category
+        -- present flag, every number with its unit, and the polarity
+        flags, recomputed from the leader's commitment text rather than
+        read from the leader's own material_terms field -- to match the
+        validator's independent extraction exactly. That last rule is what
+        stops a false baseline: "$20 per month" stored next to a genuine
+        "$10" quote disagrees with every honest extraction of a $10 page
+        and is rejected before anything is stored, so a later $15 fee can
+        never be dressed up as a reduction. Summary wording may differ;
+        the material terms may not.
         """
 
         def leader_fn() -> str:
@@ -254,16 +390,35 @@ class CommitmentDriftCircuitBreaker(gl.Contract):
                 mine = _extract(page)
             except Exception:
                 return False
+            if leader.get("fingerprint") != _fingerprint(page):
+                return False
             lowered = page.lower()
+            page_values = set(n.split(":")[0] for n in _numbers(page))
             for cat in CATEGORIES:
                 theirs = leader.get("commitments", {}).get(cat)
                 if not isinstance(theirs, dict):
                     return False
-                if bool(theirs.get("present")) != bool(mine[cat]["present"]):
-                    return False
                 quote = _clean(theirs.get("quote"), MAX_QUOTE_CHARS)
-                # A quoted commitment must be verifiable in the live page.
-                if quote and quote.lower() not in lowered:
+                if theirs.get("present"):
+                    # Evidence must exist and be verbatim in the live page.
+                    if not quote or quote.lower() not in lowered:
+                        return False
+                    # No invented numbers: every value claimed in the
+                    # commitment must actually be published on the page.
+                    for term in _numbers(_clean(theirs.get("commitment"), 400)):
+                        if term.split(":")[0] not in page_values:
+                            return False
+                # The decisive check. Terms are recomputed from the leader's
+                # commitment text (its own material_terms field is not
+                # trusted, only required to be consistent), and must equal
+                # this validator's independent extraction term for term.
+                recomputed = _material_terms(cat, {
+                    "present": bool(theirs.get("present")),
+                    "commitment": _clean(theirs.get("commitment"), 400),
+                })
+                if theirs.get("material_terms") != recomputed:
+                    return False
+                if recomputed != mine[cat]["material_terms"]:
                     return False
             return True
 
