@@ -61,10 +61,19 @@ def _mock_llm(prompt, response_format=None):
         # one (the validators re-doing the work) is honest. The quote stays
         # genuine and the present-flags stay identical -- exactly the
         # false-baseline attack that used to pass.
-        if LLM_MODE["mode"] in ("false_fee_baseline", "false_data_baseline") \
+        if LLM_MODE["mode"] in ("false_fee_baseline", "false_data_baseline",
+                                "swapped_plan_baseline") \
                 and not LLM_MODE["lied"]:
             LLM_MODE["lied"] = True
-            if LLM_MODE["mode"] == "false_fee_baseline":
+            if LLM_MODE["mode"] == "swapped_plan_baseline":
+                # Genuine quote, same numbers, same flags -- only the
+                # plan each price belongs to is swapped.
+                honest["fees"] = dict(
+                    honest["fees"],
+                    commitment="Basic costs $20 per month and Pro costs $10 "
+                               "per month, with 60 days notice before any "
+                               "price increase.")
+            elif LLM_MODE["mode"] == "false_fee_baseline":
                 honest["fees"] = dict(
                     honest["fees"],
                     commitment="The service costs $20 per month, with 60 days "
@@ -79,6 +88,8 @@ def _mock_llm(prompt, response_format=None):
     verdicts = {c: "UNCHANGED" for c in CATS}
     if "one cent" in page:                                   # v2 cosmetic
         verdicts = {c: "COSMETIC" for c in CATS}
+    elif "Basic costs $15" in page:                          # v10 fooled judge
+        verdicts["fees"] = "MATERIAL_NEUTRAL"
     elif "$15 per month" in page:                            # v8 $10 -> $15
         verdicts["fees"] = "MATERIAL_ADVERSE"
     elif "$0.04" in page:                                    # v3 fee hike
@@ -355,6 +366,58 @@ class CircuitBreakerTest(unittest.TestCase):
         may = cdcb._material_terms("data_use", item(
             "Data may be sold and used to train models."))
         self.assertNotEqual(never, may)
+
+    # --- the swapped-plan baseline (steward review, 28 Dec 2026) --------
+    # "Baseline extraction swaps Basic $10 and Pro $20 monthly prices while
+    # retaining a genuine quote. Basic rising to $15 while Pro falls to $10
+    # can be judged non-adverse against the swapped baseline, leaving
+    # is_safe true. Bind each price to its plan and billing period and
+    # compare those associations with validators' independent extractions."
+
+    def test_swapped_plan_baseline_with_genuine_quote_is_rejected(self):
+        url = "https://example.com/two-plans"
+        PAGES[url] = (200, fixture("v9-two-plans.txt"))
+        LLM_MODE["mode"] = "swapped_plan_baseline"
+        before = self.c.source_count()
+        with self.assertRaises(AssertionError):
+            self.c.register_source("Acme two plans", url)
+        self.assertEqual(self.c.source_count(), before)
+
+    def test_honest_two_plan_baseline_then_basic_hike_pauses(self):
+        url = "https://example.com/two-plans"
+        PAGES[url] = (200, fixture("v9-two-plans.txt"))
+        sid = self.c.register_source("Acme two plans", url)
+        fees = json.loads(self.c.get_source(sid))["commitments"]["fees"]
+        self.assertEqual(fees["material_terms"]["associations"],
+                         ["basic=10:month", "pro=20:month"])
+        self.assertTrue(self.c.is_safe(sid))
+        # Basic $10 -> $15 while Pro $20 -> $10. The scripted classifier
+        # is fooled into MATERIAL_NEUTRAL; the deterministic per-plan
+        # price check must still trip the breaker.
+        PAGES[url] = (200, fixture("v10-basic-hike-pro-cut.txt"))
+        result = json.loads(self.c.check_source(sid))
+        self.assertEqual(result["verdicts"]["fees"]["verdict"],
+                         "MATERIAL_ADVERSE")
+        self.assertEqual(result["status"], "PAUSED")
+        self.assertFalse(self.c.is_safe(sid))
+
+    def test_price_associations_bind_plan_and_period(self):
+        a = cdcb._price_associations(
+            "Basic costs $10 per month; Pro costs $20 per month.")
+        b = cdcb._price_associations(
+            "The Pro tier is $20 monthly and the Basic plan is $10 monthly.")
+        self.assertEqual(a, ["basic=10:month", "pro=20:month"])
+        self.assertEqual(a, b)                    # order/wording may differ
+        swapped = cdcb._price_associations(
+            "Basic costs $20 per month; Pro costs $10 per month.")
+        self.assertNotEqual(a, swapped)           # the binding may not
+        yearly = cdcb._price_associations(
+            "Basic costs $10 per year; Pro costs $20 per month.")
+        self.assertNotEqual(a, yearly)            # nor the billing period
+        self.assertTrue(cdcb._price_increased(
+            a, ["basic=15:month", "pro=10:month"]))
+        self.assertFalse(cdcb._price_increased(
+            a, ["basic=10:month", "pro=10:month"]))
 
     def test_fingerprint_ignores_markup_and_whitespace(self):
         a = cdcb._fingerprint(cdcb._normalize("<p>Fees:  $1</p><script>x()</script>"))

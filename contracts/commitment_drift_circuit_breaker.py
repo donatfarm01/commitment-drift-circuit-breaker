@@ -174,14 +174,132 @@ def _flags(cat: str, commitment: str) -> list:
     return sorted(set(flags))
 
 
+# --- Price-to-plan binding ---------------------------------------------------
+# A sorted multiset of numbers cannot tell "Basic $10, Pro $20" from
+# "Basic $20, Pro $10": both are [10, 20]. A leader storing the swapped
+# baseline next to a genuine quote then makes a later Basic rise to $15
+# (with Pro falling to $10) read as non-adverse against the swapped
+# baseline, leaving is_safe true. So every price is bound to its plan and
+# billing period -- "basic=10:month", "pro=20:month" -- derived
+# deterministically from the commitment text, and those associations are
+# part of the material terms validators compare against their independent
+# extractions. A swapped baseline disagrees with every honest extraction
+# and is rejected before anything is stored.
+
+_GENERIC_LABELS = {
+    "the", "a", "an", "it", "we", "each", "cost", "costs", "fee", "fees",
+    "price", "prices", "pricing", "service", "plan", "tier", "monthly",
+    "yearly", "annual", "annually", "per", "month", "year", "week",
+    "notice", "increase", "increases", "account", "customer", "user",
+    "users", "total", "rate", "charge", "billed", "billing", "is", "are",
+    "was", "for", "with", "and", "or", "to", "of", "at", "on", "in",
+}
+_PERIOD_RE = re.compile(
+    r"(per\s+month|monthly|/\s*month|per\s+year|yearly|annually|annual|"
+    r"/\s*year|per\s+week|weekly|/\s*week|one[-\s]time)", re.IGNORECASE)
+_PERIOD_CANON = (
+    (("month", "monthly"), "month"),
+    (("year", "yearly", "annual"), "year"),
+    (("week", "weekly"), "week"),
+    (("one",), "once"),
+)
+
+
+def _period_after(text: str, end: int) -> str:
+    """Billing period stated shortly after a price, before the next price."""
+    window = text[end:end + 48]
+    nxt = _NUMBER_RE.search(window)
+    if nxt:
+        window = window[:nxt.start()]
+    m = _PERIOD_RE.search(window)
+    if not m:
+        return ""
+    hit = m.group(1).lower()
+    for needles, canon in _PERIOD_CANON:
+        if any(n in hit for n in needles):
+            return canon
+    return ""
+
+
+def _plan_before(text: str, start: int) -> str:
+    """The plan a price belongs to, from the words just before it.
+
+    Recognises "Basic costs $10", "Basic plan: $10", "the Pro tier is $20"
+    and "$10 for Basic" (handled by the caller). Generic words ("the fee
+    is $10") yield no plan, so a single unlabelled price stays unlabelled
+    however it is worded.
+    """
+    window = text[max(0, start - 64):start]
+    # Only the current clause: cut at the last separator.
+    cut = max(window.rfind(";"), window.rfind("."),
+              window.lower().rfind(" and "))
+    if cut >= 0:
+        window = window[cut + 1:]
+    m = re.search(
+        r"([A-Za-z][A-Za-z0-9_-]*)\s+(?:plan|tier)\b[^$0-9]{0,24}$",
+        window, re.IGNORECASE)
+    if m and m.group(1).lower() not in _GENERIC_LABELS:
+        return m.group(1).lower()
+    m = re.search(
+        r"\b([A-Z][A-Za-z0-9_-]*)\b\s*(?:costs?|is|are|priced(?:\s+at)?|:|=|—|-)?\s*$",
+        window)
+    if m and m.group(1).lower() not in _GENERIC_LABELS:
+        return m.group(1).lower()
+    return ""
+
+
+def _plan_after(text: str, end: int) -> str:
+    m = re.match(r"\s*(?:per\s+\w+\s+)?for\s+(?:the\s+)?([A-Za-z][A-Za-z0-9_-]*)",
+                 text[end:end + 48], re.IGNORECASE)
+    if m and m.group(1).lower() not in _GENERIC_LABELS:
+        return m.group(1).lower()
+    return ""
+
+
+def _price_associations(commitment: str) -> list:
+    """Every currency price bound to its plan and billing period.
+
+    "Basic costs $10 per month; Pro costs $20 per month" ->
+    ["basic=10:month", "pro=20:month"]. Swapping the prices changes the
+    associations even though the bare number multiset is identical.
+    """
+    out = []
+    for m in _NUMBER_RE.finditer(commitment):
+        symbol, value, unit = m.groups()
+        if not symbol and _UNIT_ALIASES.get((unit or "").lower(), "") != "currency":
+            continue
+        plan = _plan_before(commitment, m.start()) or _plan_after(commitment, m.end())
+        period = _period_after(commitment, m.end())
+        out.append(f"{plan}={_canonical_number(value)}:{period}")
+    return sorted(out)
+
+
+def _price_increased(baseline: list, current: list) -> bool:
+    """True if any plan's price rose for the same billing period."""
+    def parse(assocs):
+        parsed = {}
+        for a in assocs:
+            plan, _, rest = a.partition("=")
+            value, _, period = rest.partition(":")
+            try:
+                parsed[(plan, period)] = float(value)
+            except ValueError:
+                pass
+        return parsed
+    base, cur = parse(baseline), parse(current)
+    return any(key in cur and cur[key] > value for key, value in base.items())
+
+
 def _material_terms(cat: str, item: dict) -> dict:
     if not item.get("present"):
-        return {"present": False, "numbers": [], "flags": []}
+        return {"present": False, "numbers": [], "flags": [], "associations": []}
     commitment = item.get("commitment", "")
     return {
         "present": True,
         "numbers": _numbers(commitment),
         "flags": _flags(cat, commitment),
+        # Prices bound to plan + period; only fees carry prices.
+        "associations": _price_associations(commitment) if cat == "fees" else [],
     }
 
 
@@ -197,8 +315,11 @@ For EVERY category, report:
   number, deadline, notice period and condition exactly as published
   (empty string if absent). The numbers and rights in this sentence are
   checked term by term against other validators' independent extractions,
-  so include ALL of them and invent none: for fees the price, its period
-  and any notice before increases; for termination whether it needs cause
+  so include ALL of them and invent none: for fees EVERY price bound to
+  its plan and billing period, written plan-first exactly like "Basic
+  costs $10 per month; Pro costs $20 per month" -- never list prices
+  detached from their plans, and never swap which plan a price belongs
+  to -- plus any notice before increases; for termination whether it needs cause
   or material breach, the notice, and any chance to cure; for data_use
   whether data may be sold, shared or trained on, or never is; for
   jurisdiction the governing-law and venue names exactly as published;
@@ -272,7 +393,10 @@ For EVERY category choose exactly one verdict:
 
 Judge substance, not tone. A friendly rewrite that removes a notice period
 is MATERIAL_ADVERSE. If a category was absent in the baseline and is still
-absent, it is UNCHANGED.
+absent, it is UNCHANGED. Compare fees plan by plan: each price belongs to
+its named plan and billing period (see the baseline fees material_terms
+associations, e.g. "basic=10:month"). One plan rising is MATERIAL_ADVERSE
+even if another plan falls by more; never net prices across plans.
 
 Also give, per category:
 - "quote": a short verbatim quote from the CURRENT page supporting the
@@ -478,6 +602,23 @@ class CommitmentDriftCircuitBreaker(gl.Contract):
                 }
             else:
                 verdicts = _classify(baseline, page)
+                # Deterministic floor under the classification: if any
+                # plan's price rose against its own baseline association,
+                # fees is MATERIAL_ADVERSE whatever the prose verdict
+                # says -- a rise on one plan can never be netted against
+                # a fall on another, or against a swapped baseline.
+                base_assoc = baseline.get("fees", {}).get(
+                    "material_terms", {}).get("associations", [])
+                if base_assoc:
+                    current = _extract(page)
+                    cur_assoc = current["fees"]["material_terms"]["associations"]
+                    if _price_increased(base_assoc, cur_assoc):
+                        verdicts["fees"] = {
+                            "verdict": "MATERIAL_ADVERSE",
+                            "quote": current["fees"]["quote"],
+                            "reason": "A plan price rose against its baseline "
+                                      "plan/period association.",
+                        }
             return json.dumps({"fingerprint": fingerprint, "verdicts": verdicts}, sort_keys=True)
 
         def validator_fn(leader_result) -> bool:
