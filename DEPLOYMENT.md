@@ -1,6 +1,46 @@
 # Live deployment — GenLayer Studionet
 
-## Fixed version (20 Dec 2026) — the version to review
+## Plan-bound version (28 Dec 2026) — the version to review
+
+- **Network:** stable Studionet, chain 61999
+- **Contract:** `0x8590911E46aad706E23D0cF935a277e5D67a1b8e`
+- **Studio:** https://studio.genlayer.com/?import-contract=0x8590911E46aad706E23D0cF935a277e5D67a1b8e
+- **Explorer:** https://explorer-studio.genlayer.com/address/0x8590911E46aad706E23D0cF935a277e5D67a1b8e
+- **Deployer:** `0x73A4Ae271e132eDD106A0921A871D2bD2D68ADBb` (throwaway account)
+
+Steward review of the 20 Dec version found a swapped-plan hole: *"Baseline
+extraction swaps Basic $10 and Pro $20 monthly prices while retaining a
+genuine quote. Basic rising to $15 while Pro falls to $10 can be judged
+non-adverse against the swapped baseline, leaving is_safe true. Bind each
+price to its plan and billing period and compare those associations with
+validators' independent extractions."*
+
+Exactly that is now implemented. Every price is bound deterministically to
+its plan and billing period (`basic=10:month`, `pro=20:month`) as part of
+the fees material terms, so a swapped baseline disagrees with every honest
+independent extraction and is rejected before storage. On re-check, a
+deterministic floor also applies: if any plan's price rose against its own
+baseline association, fees is `MATERIAL_ADVERSE` whatever the prose
+verdict says — a rise on one plan is never netted against a fall on
+another.
+
+### Exercised end to end (28 Dec 2026)
+
+| Step | Transaction | Result |
+|---|---|---|
+| Deploy | `0x706fe816ca52b55d6ed459ef133714c5d190c3228e34e7eecf2dd6dffc4184a5` | FINALIZED, `FINISHED_WITH_RETURN` |
+| `register_source` on `fixtures/live-two-plans.txt` (Basic $10/mo, Pro $20/mo) from a fresh account | `0x553b8e35d98564d5867f5bde8830f2b81ee48781e8491381f18441efa1e10123` | on-chain associations `["basic=10:month", "pro=20:month"]`, `ACTIVE`, `is_safe = true` |
+| Live fixture changed: Basic $10 -> $15, Pro $20 -> $10 | (git commit) | — |
+| `check_source` (after upstream cache expired; two earlier checks saw the cached old page, fingerprint identical, `UNCHANGED`) | `0x12751f625de200ca40cb632b0daf7e67bfa9382152a84ebdc450dcb2bd2b0474` | `fees: MATERIAL_ADVERSE` ("A plan price rose against its baseline plan/period association."), status **`PAUSED`**, `is_safe = false` |
+
+Honest split of evidence: a dishonest leader cannot be produced on demand
+on Studionet, so rejection of the swapped baseline (genuine quote, same
+numbers and flags) is proven in the direct tests, where the leader swaps
+and validators re-extract honestly. Studionet proves live that honest
+validators store the plan/period associations and that Basic $15 / Pro $10
+trips the breaker.
+
+## Fixed version (20 Dec 2026, superseded)
 
 - **Network:** stable Studionet, chain 61999
 - **Contract:** `0xAC3972BFdBb8a123fC0886758DA602F990852a7b`
